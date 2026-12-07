@@ -160,7 +160,6 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
     /// This makes the element not be a flex container, with all that it
     /// implies, but it should be safe. It matches blink, see
     /// https://bugzilla.mozilla.org/show_bug.cgi?id=1786147#c10
-    #[cfg(feature = "gecko")]
     fn adjust_for_webkit_line_clamp(&mut self) {
         use crate::properties::longhands::_moz_box_orient::computed_value::T as BoxOrient;
         use crate::values::specified::box_::DisplayOutside;
@@ -1096,7 +1095,6 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
         }
         self.adjust_for_top_layer();
         self.blockify_if_necessary(layout_parent_style, element);
-        #[cfg(feature = "gecko")]
         self.adjust_for_webkit_line_clamp();
         self.adjust_for_position();
         self.adjust_for_overflow();
@@ -1118,5 +1116,244 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
             self.adjust_for_try_tactic(try_tactic);
         }
         self.set_bits();
+    }
+}
+
+#[cfg(all(test, feature = "servo"))]
+mod tests {
+    use super::*;
+    use crate::context::{QuirksMode, TreeCountingCaches};
+    use crate::device::Device;
+    use crate::device::servo::{FontMetricsProvider, MediaData};
+    use crate::dom::DummyElementContext;
+    use crate::font_metrics::FontMetrics;
+    use crate::media_queries::MediaType;
+    use crate::properties::longhands::_moz_box_orient::computed_value::T as BoxOrient;
+    use crate::properties::{
+        PropertyDeclaration, PropertyDeclarationBlock, parse_style_attribute, style_structs,
+    };
+    use crate::queries::values::{
+        PrefersColorScheme, PrefersContrast, PrefersReducedMotion, PrefersReducedTransparency,
+    };
+    use crate::rule_tree::RuleCascadeFlags;
+    use crate::servo::media_features::PointerCapabilities;
+    use crate::stylesheets::container_rule::ContainerSizeQuery;
+    use crate::stylesheets::{CssRuleType, UrlExtraData};
+    use crate::values::computed::font::GenericFontFamily;
+    use crate::values::computed::{CSSPixelLength, Length, ToComputedValue};
+    use crate::values::generics::box_::BlockEllipsis;
+    use crate::values::specified::font::QueryFontMetricsFlags;
+    use euclid::{Scale, Size2D};
+
+    #[derive(Debug)]
+    struct DummyFontMetricsProvider;
+
+    impl FontMetricsProvider for DummyFontMetricsProvider {
+        fn query_font_metrics(
+            &self,
+            _vertical: bool,
+            _font: &style_structs::Font,
+            _base_size: CSSPixelLength,
+            _flags: QueryFontMetricsFlags,
+        ) -> FontMetrics {
+            FontMetrics::default()
+        }
+
+        fn base_size_for_generic(&self, _generic: GenericFontFamily) -> Length {
+            Length::new(16.0)
+        }
+    }
+
+    struct WebkitLineClampPrefGuard {
+        prev_webkit_box: bool,
+        prev_line_clamp: bool,
+    }
+
+    impl WebkitLineClampPrefGuard {
+        fn set(webkit_box: bool, line_clamp: bool) -> Self {
+            let prev_webkit_box = static_prefs::pref!("layout.css.display-webkit-box.enabled");
+            let prev_line_clamp = static_prefs::pref!("layout.css.line-clamp.enabled");
+            static_prefs::set_pref!("layout.css.display-webkit-box.enabled", webkit_box);
+            static_prefs::set_pref!("layout.css.line-clamp.enabled", line_clamp);
+            Self {
+                prev_webkit_box,
+                prev_line_clamp,
+            }
+        }
+    }
+
+    impl Drop for WebkitLineClampPrefGuard {
+        fn drop(&mut self) {
+            static_prefs::set_pref!(
+                "layout.css.display-webkit-box.enabled",
+                self.prev_webkit_box
+            );
+            static_prefs::set_pref!("layout.css.line-clamp.enabled", self.prev_line_clamp);
+        }
+    }
+
+    fn test_device() -> Device {
+        let default_values = ComputedValues::initial_values_with_font_override(
+            style_structs::Font::initial_values(),
+        );
+        Device::new(
+            default_values,
+            Box::new(DummyFontMetricsProvider),
+            Box::from("Submit"),
+            (0, 0),
+            MediaData {
+                media_type: MediaType::screen(),
+                viewport_size: Size2D::new(800.0, 600.0),
+                device_size: Size2D::new(800.0, 600.0),
+                device_pixel_ratio: Scale::new(1.0),
+                quirks_mode: QuirksMode::NoQuirks,
+                prefers_color_scheme: PrefersColorScheme::Light,
+                prefers_contrast: PrefersContrast::NoPreference,
+                prefers_reduced_motion: PrefersReducedMotion::NoPreference,
+                prefers_reduced_transparency: PrefersReducedTransparency::NoPreference,
+                primary_pointer_capabilities: PointerCapabilities::FINE,
+                all_pointer_capabilities: PointerCapabilities::FINE,
+            },
+        )
+    }
+
+    fn parse_decls(css: &str) -> PropertyDeclarationBlock {
+        let url_data = UrlExtraData::from(url::Url::parse("about:blank").unwrap());
+        parse_style_attribute(
+            css,
+            &url_data,
+            None,
+            QuirksMode::NoQuirks,
+            CssRuleType::Style,
+        )
+    }
+
+    fn build_and_adjust(
+        device: &Device,
+        block: &PropertyDeclarationBlock,
+    ) -> servo_arc::Arc<ComputedValues> {
+        let mut builder = StyleBuilder::new(device, None, None, None, None, false);
+        let mut conditions = crate::rule_cache::RuleCacheConditions::default();
+        let mut caches = TreeCountingCaches::default();
+        let context = crate::values::computed::Context::new(
+            StyleBuilder::new(device, None, None, None, None, false),
+            QuirksMode::NoQuirks,
+            &mut conditions,
+            ContainerSizeQuery::none(),
+            RuleCascadeFlags::empty(),
+            &DummyElementContext {},
+            &mut caches,
+        );
+        for (decl, _) in block.declaration_importance_iter() {
+            match decl {
+                PropertyDeclaration::Display(v) => {
+                    builder.mutate_box().set_display(*v);
+                },
+                PropertyDeclaration::MozBoxOrient(v) => {
+                    builder.mutate_xul().set__moz_box_orient(*v);
+                },
+                PropertyDeclaration::LineClamp(v) => {
+                    builder
+                        .mutate_box()
+                        .set_line_clamp(*v.to_computed_value(&context));
+                },
+                _ => {},
+            }
+        }
+        StyleAdjuster::new(&mut builder).adjust_for_webkit_line_clamp();
+        builder.build()
+    }
+
+    #[test]
+    fn webkit_line_clamp_parsing_and_style_adjustment() {
+        // Default prefs are false; declarations gated by them must not parse.
+        assert!(!static_prefs::pref!(
+            "layout.css.display-webkit-box.enabled"
+        ));
+        assert!(!static_prefs::pref!("layout.css.line-clamp.enabled"));
+        let disabled_block = parse_decls(
+            "overflow: hidden; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;",
+        );
+        // Only `overflow: hidden` (overflow-x + overflow-y) parses while prefs are disabled.
+        assert_eq!(disabled_block.len(), 2);
+
+        let _guard = WebkitLineClampPrefGuard::set(true, true);
+        let device = test_device();
+
+        // All four -webkit-box-orient values (including inline-axis / block-axis aliases) parse.
+        for (input, expected) in [
+            ("vertical", BoxOrient::Vertical),
+            ("horizontal", BoxOrient::Horizontal),
+            ("block-axis", BoxOrient::Vertical),
+            ("inline-axis", BoxOrient::Horizontal),
+        ] {
+            let block = parse_decls(&format!("-webkit-box-orient: {input};"));
+            assert_eq!(
+                block.len(),
+                1,
+                "failed to parse -webkit-box-orient: {input}"
+            );
+            let style = build_and_adjust(&device, &block);
+            assert_eq!(*style.get_xul().get__moz_box_orient(), expected);
+        }
+
+        // Tailwind v4 exact `.line-clamp-2` rule parses all 4 declarations
+        // (overflow -> overflow-x + overflow-y, display, -moz-box-orient, line-clamp = 5 longhands)
+        // and adjusts display: -webkit-box -> Display::FlowRoot while preserving original_display.
+        let tw_block = parse_decls(
+            "overflow: hidden; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;",
+        );
+        assert_eq!(tw_block.len(), 5);
+        let style = build_and_adjust(&device, &tw_block);
+        let box_style = style.get_box();
+        assert_eq!(box_style.display, Display::FlowRoot);
+        assert_eq!(box_style.original_display, Display::WebkitBox);
+        let clamp = box_style.get_line_clamp();
+        assert!(!clamp.is_none());
+        assert_eq!(clamp.max_lines.lines_value().map(|n| n.0), Some(2));
+        assert_eq!(clamp.block_ellipsis, BlockEllipsis::Ellipsis);
+        assert!(clamp.webkit_legacy);
+
+        // `-webkit-inline-box` rewrites to `Display::InlineBlock` and keeps `original_display`.
+        let inline_block = parse_decls(
+            "display: -webkit-inline-box; -webkit-box-orient: block-axis; -webkit-line-clamp: 1;",
+        );
+        assert_eq!(inline_block.len(), 3);
+        let inline_style = build_and_adjust(&device, &inline_block);
+        assert_eq!(inline_style.get_box().display, Display::InlineBlock);
+        assert_eq!(
+            inline_style.get_box().original_display,
+            Display::WebkitInlineBox
+        );
+        assert_eq!(
+            inline_style
+                .get_box()
+                .get_line_clamp()
+                .max_lines
+                .lines_value()
+                .map(|n| n.0),
+            Some(1)
+        );
+
+        // Horizontal orientation must NOT rewrite display.
+        let horiz_block = parse_decls(
+            "display: -webkit-box; -webkit-box-orient: horizontal; -webkit-line-clamp: 2;",
+        );
+        let horiz_style = build_and_adjust(&device, &horiz_block);
+        assert_eq!(horiz_style.get_box().display, Display::WebkitBox);
+        assert_eq!(horiz_style.get_box().original_display, Display::WebkitBox);
+
+        // `-webkit-line-clamp: none` parses cleanly and must NOT rewrite display.
+        let none_block = parse_decls(
+            "display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: none;",
+        );
+        assert_eq!(none_block.len(), 3);
+        let none_style = build_and_adjust(&device, &none_block);
+        assert_eq!(none_style.get_box().display, Display::WebkitBox);
+        assert!(none_style.get_box().get_line_clamp().is_none());
+
+        // Non-positive integer is rejected by `-webkit-line-clamp`.
+        let zero_block = parse_decls("-webkit-line-clamp: 0;");
+        assert_eq!(zero_block.len(), 0);
     }
 }

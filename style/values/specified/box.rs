@@ -1545,7 +1545,6 @@ impl LineClamp {
     }
 
     /// Serializes the legacy `-webkit-line-clamp` syntax.
-    #[cfg_attr(feature = "servo", allow(unused))]
     pub(crate) fn to_css_legacy<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
     where
         W: fmt::Write,
@@ -2590,9 +2589,9 @@ pub enum BoxDirection {
 )]
 #[repr(u8)]
 pub enum BoxOrient {
-    #[cfg_attr(feature = "gecko", parse(aliases = "inline-axis"))]
+    #[parse(aliases = "inline-axis")]
     Horizontal,
-    #[cfg_attr(feature = "gecko", parse(aliases = "block-axis"))]
+    #[parse(aliases = "block-axis")]
     Vertical,
 }
 
