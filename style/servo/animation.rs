@@ -1294,6 +1294,7 @@ impl ElementAnimationSet {
         for animation in self.animations.iter_mut() {
             if animation.is_cancelled_in_new_style(new_style) {
                 animation.state = AnimationState::Canceled;
+                self.dirty = true;
             }
         }
 
