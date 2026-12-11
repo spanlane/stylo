@@ -639,6 +639,71 @@ trait PrivateMatchMethods: TElement {
             .set(&pseudo_element, new_style.0);
     }
 
+    /// Strip stale previous-frame animation/transition rules from `old_style` so that
+    /// `ElementAnimationSet::update_transitions_for_new_style` can re-apply only the
+    /// animations and transitions still active at `now` per CSS Transitions Level 1 §3.
+    /// Non-animated properties retain their exact `old_style` values.
+    #[cfg(feature = "servo")]
+    fn before_change_base_style(
+        &self,
+        context: &mut StyleContext<Self>,
+        old_style: &Arc<ComputedValues>,
+    ) -> Option<Arc<ComputedValues>> {
+        use crate::properties::PropertyDeclarationIdSet;
+        use crate::properties::animated_properties::AnimationValue;
+
+        let rule_node = old_style.rules();
+        let without_animation_rules = context
+            .shared
+            .stylist
+            .rule_tree()
+            .remove_animation_rules(rule_node)?;
+
+        let mut animated_properties = PropertyDeclarationIdSet::default();
+        for node in rule_node
+            .self_and_ancestors()
+            .take_while(|n| n.cascade_level() >= CascadeLevel::new(CascadeOrigin::SMILOverride))
+        {
+            if !node.cascade_level().is_animation() {
+                continue;
+            }
+            if let Some(source) = node.style_source() {
+                let block = source.read(node.cascade_level().guard(&context.shared.guards));
+                for (decl, _) in block.declaration_importance_iter() {
+                    animated_properties.insert(decl.id());
+                }
+            }
+        }
+        if animated_properties.is_empty() {
+            return None;
+        }
+
+        let inputs = CascadeInputs {
+            rules: Some(without_animation_rules),
+            visited_rules: old_style.visited_rules().cloned(),
+            flags: old_style.flags.for_cascade_inputs(),
+            included_cascade_flags: RuleCascadeFlags::empty(),
+        };
+        let underlying = StyleResolverForElement::new(
+            *self,
+            context,
+            RuleInclusion::All,
+            PseudoElementResolution::IfApplicable,
+        )
+        .cascade_style_and_visited_with_default_parents(inputs)
+        .0;
+
+        let shared_context = context.shared;
+        let mut stripped = Arc::clone(old_style);
+        let mutable_style = Arc::make_mut(&mut stripped);
+        for prop in animated_properties.iter() {
+            if let Some(value) = AnimationValue::from_computed_values(prop, &underlying) {
+                value.set_in_style_for_servo(mutable_style, shared_context);
+            }
+        }
+        Some(stripped)
+    }
+
     #[cfg(feature = "servo")]
     fn process_animations_for_style(
         &self,
@@ -672,8 +737,12 @@ trait PrivateMatchMethods: TElement {
         }
 
         let mut after_change_style = None;
+        let mut before_change_base = None;
         if might_need_transitions_update {
             after_change_style = self.after_change_style(context, new_values);
+            if let Some(old) = old_values.as_ref() {
+                before_change_base = self.before_change_base_style(context, old);
+            }
         }
 
         let key = AnimationSetKey::new(self.as_node().opaque(), pseudo_element);
@@ -684,6 +753,16 @@ trait PrivateMatchMethods: TElement {
             .write()
             .remove(&key)
             .unwrap_or_default();
+
+        // Evaluate CSS transitions BEFORE starting/canceling CSS animations for the new
+        // style so both `before-change style` and `after-change style` reflect the
+        // before-change `animation-*` properties updated to `now` (CSS Transitions §3).
+        animation_set.update_transitions_for_new_style(
+            might_need_transitions_update,
+            &shared_context,
+            before_change_base.as_ref().or(old_values.as_ref()),
+            after_change_style.as_ref().unwrap_or(new_values),
+        );
 
         // Starting animations is expensive, because we have to recalculate the style
         // for all the keyframes. We only want to do this if we think that there's a
@@ -703,13 +782,6 @@ trait PrivateMatchMethods: TElement {
                 &mut resolver,
             );
         }
-
-        animation_set.update_transitions_for_new_style(
-            might_need_transitions_update,
-            &shared_context,
-            old_values.as_ref(),
-            after_change_style.as_ref().unwrap_or(new_values),
-        );
 
         // This should change the computed values in the style, so we don't need
         // to mark this set as dirty.

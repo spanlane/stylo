@@ -75,6 +75,12 @@ impl PropertyAnimation {
     /// Update the given animation at a given point of progress.
     fn calculate_value(&self, progress: f64) -> AnimationValue {
         let progress = self.timing_function_output(progress);
+        if progress == 0.0 {
+            return self.from.clone();
+        }
+        if progress == 1.0 {
+            return self.to.clone();
+        }
         let procedure = Procedure::Interpolate { progress };
         self.from.animate(&self.to, procedure).unwrap_or_else(|()| {
             // Fall back to discrete interpolation
@@ -426,6 +432,27 @@ impl ComputedKeyframe {
     where
         E: TElement,
     {
+        let rule_node = base_style.rules();
+        let unstyled_base;
+        let base_style = if let Some(without_animation_rules) = context
+            .stylist
+            .rule_tree()
+            .remove_animation_rules(rule_node)
+        {
+            let inputs = CascadeInputs {
+                rules: Some(without_animation_rules),
+                visited_rules: base_style.visited_rules().cloned(),
+                flags: base_style.flags.for_cascade_inputs(),
+                included_cascade_flags: RuleCascadeFlags::empty(),
+            };
+            unstyled_base = resolver
+                .cascade_style_and_visited_with_default_parents(inputs)
+                .0;
+            &unstyled_base
+        } else {
+            base_style
+        };
+
         let animation_values_from_style: Vec<AnimationValue> = animating_properties
             .iter()
             .map(|property| {
